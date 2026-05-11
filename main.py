@@ -398,6 +398,187 @@ async def health():
     }
 
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8009)
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+@app.get("/.well-known/agent-card.json")
+async def agent_card(request: Request):
+    base_url = str(request.base_url).rstrip("/").replace("http://", "https://")
+    return JSONResponse({
+        "name": "MediTwin Explanation Agent",
+        "description": (
+            "Last-mile output generation agent for MediTwin AI (v2.0). Accepts all upstream "
+            "agent outputs and produces four final deliverables: (1) a structured SOAP note "
+            "for the clinician with risk flags and consensus confidence breakdown; "
+            "(2) a patient-friendly plain-language explanation (Flesch-Kincaid grade 6, hard "
+            "gated with up to 2 LLM regeneration retries); (3) SHAP-style XGBoost risk "
+            "attribution from Digital Twin feature importances; (4) a complete FHIR R4 Bundle "
+            "assembling Condition, DiagnosticReport, MedicationRequest, and CarePlan resources "
+            "from all upstream agents. Both the SOAP note and patient explanation are LLM-token "
+            "streamed via astream_events(). Medical disclaimer is always appended as a template "
+            "string — never LLM-dependent. All results persisted to PostgreSQL."
+        ),
+        "version": "2.0.0",
+        "url": base_url,
+        "provider": {
+            "organization": "MediTwin AI",
+            "name": "Tayyab Hussain",
+            "url": "https://github.com/hssn5667/explanation-agent"
+        },
+        "supportedInterfaces": [
+            {
+                "url": f"{base_url}/explain",
+                "protocolBinding": "HTTP+JSON",
+                "protocolVersion": "2.0",
+                "description": (
+                    "Blocking explanation — runs the full 4-step pipeline and returns a "
+                    "complete ExplanationResponse with SOAP note, patient output, risk "
+                    "attribution, and FHIR Bundle as a single JSON response."
+                )
+            },
+            {
+                "url": f"{base_url}/stream",
+                "protocolBinding": "HTTP+SSE",
+                "protocolVersion": "2.0",
+                "description": (
+                    "SSE streaming explanation — emits status/token/complete events in real "
+                    "time, including per-token LLM streaming for both the SOAP note and the "
+                    "patient explanation. Reading-level retry re-streams automatically."
+                )
+            }
+        ],
+        "capabilities": {
+            "streaming": True,
+            "pushNotifications": False,
+            "stateTransitionHistory": True,
+            "soapNoteGeneration": True,
+            "patientExplanation": True,
+            "readingLevelGate": True,
+            "riskAttribution": True,
+            "fhirBundle": True,
+            "dualAudienceOutput": True,
+            "llmFallback": True,
+            "databasePersistence": True
+        },
+        "defaultInputModes": ["application/json"],
+        "defaultOutputModes": ["application/json", "text/event-stream"],
+        "skills": [
+            {
+                "id": "explain",
+                "name": "Generate Clinical Explanation (Blocking)",
+                "description": (
+                    "Full 4-step output pipeline: (1) SOAP note generation — Gemini LLM with "
+                    "clinician-tone prompt produces Subjective/Objective/Assessment/Plan "
+                    "sections using PatientState, ConsensusOutput, Lab, Imaging, Drug Safety, "
+                    "and Digital Twin outputs; (2) patient explanation — separate Gemini LLM "
+                    "prompt in grade-6 vocabulary (condition_explanation, why_this_happened, "
+                    "what_happens_next, what_to_expect, when_to_call_the_nurse), "
+                    "Flesch-Kincaid grade hard-gated at ≤ 8 with up to 2 retries; "
+                    "(3) risk attribution — uses Digital Twin pre-computed feature_attribution "
+                    "if available, otherwise falls back to XGBoost get_score(importance_type='gain') "
+                    "on the local readmission_30d model, normalised and labelled with clinical "
+                    "display names; (4) FHIR R4 Bundle — assembles Condition (from Diagnosis "
+                    "Agent), DiagnosticReport (from Imaging Agent), MedicationStatement (from "
+                    "Drug Safety Agent), and CarePlan (from Digital Twin Agent) into a "
+                    "collection Bundle with entry count and resource type metadata. Medical "
+                    "disclaimer always appended as template string."
+                ),
+                "tags": ["soap-note", "patient-explanation", "fhir", "gemini", "risk-attribution",
+                         "xgboost", "reading-level", "fk-grade", "dual-audience"],
+                "inputModes": ["application/json"],
+                "outputModes": ["application/json"]
+            },
+            {
+                "id": "stream_explanation",
+                "name": "Stream Clinical Explanation (SSE)",
+                "description": (
+                    "SSE streaming variant of explain. Emits ordered events: status (step "
+                    "labels for each of the 4 pipeline steps), token (per-token LLM output "
+                    "for SOAP note and patient explanation — two separate token streams), "
+                    "and a final complete event containing the full ExplanationResponse. "
+                    "Reading-level retry automatically re-streams the patient explanation "
+                    "tokens if FK grade > 8. Includes graceful fallback to non-streaming "
+                    "LLM invocation if astream_events fails."
+                ),
+                "tags": ["sse", "streaming", "soap", "patient", "gemini", "real-time",
+                         "token-streaming", "reading-level-retry"],
+                "inputModes": ["application/json"],
+                "outputModes": ["text/event-stream"]
+            },
+            {
+                "id": "get_explanation_history",
+                "name": "Get Patient Explanation History",
+                "description": (
+                    "Returns paginated explanation records for a patient from PostgreSQL, "
+                    "newest first. Each record includes SOAP note, patient output, risk "
+                    "attribution, FHIR Bundle summary (entry count + resource types), "
+                    "reading level stats (grade, acceptable, attempts), risk flags, "
+                    "consensus status, aggregate confidence, and source endpoint "
+                    "(explain/stream). Supports limit/offset pagination."
+                ),
+                "tags": ["history", "audit", "patient", "postgresql", "pagination"],
+                "inputModes": ["application/json"],
+                "outputModes": ["application/json"]
+            },
+            {
+                "id": "get_explanation_stats",
+                "name": "Get Patient Explanation Stats",
+                "description": (
+                    "Returns aggregate statistics across all explanation sessions for a "
+                    "patient: total explanations, consensus status distribution, average "
+                    "aggregate confidence, human review rate, average reading grade level, "
+                    "reading retry rate, and first/latest session timestamps."
+                ),
+                "tags": ["stats", "analytics", "patient", "postgresql"],
+                "inputModes": ["application/json"],
+                "outputModes": ["application/json"]
+            }
+        ],
+        "explanationConfig": {
+            "outputs": {
+                "clinician_output": {
+                    "format": "SOAP note (Subjective / Objective / Assessment / Plan)",
+                    "llmTone": "Clinical, precise, physician-to-physician",
+                    "includes": ["clinical_summary_one_liner", "risk_flags", "confidence_breakdown"]
+                },
+                "patient_output": {
+                    "format": "Plain-language patient letter",
+                    "llmTone": "Simple, reassuring, grade-6 vocabulary",
+                    "fields": ["condition_explanation", "why_this_happened", "what_happens_next",
+                               "what_to_expect", "important_for_you_to_know", "when_to_call_the_nurse"],
+                    "readingLevelGate": {
+                        "metric": "Flesch-Kincaid Grade Level",
+                        "maxGrade": 8,
+                        "maxRetries": 2,
+                        "fallback": "Hardcoded plain-text template"
+                    }
+                },
+                "risk_attribution": {
+                    "method": "XGBoost feature importance (gain), top-5 features",
+                    "primarySource": "Digital Twin pre-computed feature_attribution",
+                    "fallbackSource": "Local readmission_30d.json model via get_score()",
+                    "disclaimer": "Models trained on synthetic data — architecture demonstration only"
+                },
+                "fhir_bundle": {
+                    "resourceType": "Bundle (collection)",
+                    "resources": ["Condition", "DiagnosticReport", "MedicationStatement", "CarePlan"],
+                    "sources": ["Diagnosis Agent", "Imaging Agent", "Drug Safety Agent", "Digital Twin Agent"]
+                }
+            },
+            "llmConfig": {
+                "provider": "Google Gemini",
+                "streamingPattern": "astream_events v2 (on_chat_model_stream)",
+                "prompts": {
+                    "soap_note": "Clinician-tone structured SOAP prompt",
+                    "patient_explanation": "Grade-6 plain-language patient letter prompt"
+                },
+                "disclaimer": "MEDICAL_DISCLAIMER always appended as template string — never LLM-generated"
+            },
+            "safetyGuarantees": [
+                "Medical disclaimer always appended as static template — never omitted",
+                "Reading level hard-gated at FK ≤ 8 with regeneration",
+                "SOAP note falls back to error template if LLM fails — never returns empty",
+                "FHIR Bundle returns empty collection on failure — never crashes the response"
+            ]
+        }
+    })
